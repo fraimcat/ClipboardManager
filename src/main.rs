@@ -473,6 +473,8 @@ struct App {
     /// Position among the found entries, moved with the arrow keys.
     selected: usize,
     scroll: f32,
+    /// Whether the panel has had the focus since it was shown.
+    focused: bool,
     /// Whether an empty frame was already drawn before hiding.
     blank_drawn: bool,
     /// Whether hiding also returns the focus to the previous program.
@@ -632,6 +634,9 @@ impl eframe::App for App {
             }
         }
         self.started = true;
+        if BLANK.load(Ordering::Relaxed) {
+            self.focused = false;
+        }
         if self.toggle_autostart.swap(false, Ordering::Relaxed) {
             self.switch_autostart(ctx);
         }
@@ -674,7 +679,13 @@ impl eframe::App for App {
             egui::Event::WindowFocused(focused) => Some(*focused),
             _ => None,
         });
-        let (opened, lost_focus) = (focus == Some(true), focus == Some(false));
+        let opened = focus == Some(true);
+        // X11 reports every newly shown window as unfocused first, which is not a click elsewhere.
+        let lost_focus = focus == Some(false) && self.focused;
+        if focus == Some(false) && !self.focused {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
+        }
+        self.focused = focus.unwrap_or(self.focused);
         let mut done = ui.input(|i| i.key_pressed(egui::Key::Escape));
 
         let search_id = egui::Id::unique("search");
@@ -953,6 +964,7 @@ fn main() -> eframe::Result {
                 paste,
                 selected: 0,
                 scroll: 0.0,
+                focused: false,
                 blank_drawn: false,
                 focus_back: false,
                 clipboard: Clipboard::new()?,
