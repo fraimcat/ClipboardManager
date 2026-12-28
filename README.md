@@ -6,13 +6,13 @@
 
 ## Скачать
 
-- **Mac:** [ClipboardManager-mac.zip](https://github.com/fraimcat/ClipboardManager/releases/latest/download/ClipboardManager-mac.zip), macOS 11 или новее, Apple Silicon и Intel
+- **Mac:** [ClipboardManager-mac.dmg](https://github.com/fraimcat/ClipboardManager/releases/latest/download/ClipboardManager-mac.dmg), macOS 11 или новее, Apple Silicon и Intel
 - **Windows:** [ClipboardManager-windows.exe](https://github.com/fraimcat/ClipboardManager/releases/latest/download/ClipboardManager-windows.exe), Windows 10 или новее
 - **Linux:** [ClipboardManager-linux.tar.gz](https://github.com/fraimcat/ClipboardManager/releases/latest/download/ClipboardManager-linux.tar.gz), Ubuntu 22.04 или новее и другие системы с glibc 2.35, x86-64
 
 У программы нет платной подписи, поэтому при первом запуске система предупредит:
 
-- **Mac:** распакуйте архив, перенесите ClipboardManager в «Программы» и откройте. Когда macOS откажет, зайдите в «Системные настройки → Конфиденциальность и безопасность» и нажмите «Всё равно открыть».
+- **Mac:** откройте образ, перетащите ClipboardManager на папку Applications и запустите его из «Программ». Когда macOS откажет, зайдите в «Системные настройки → Конфиденциальность и безопасность» и нажмите «Всё равно открыть».
 - **Windows:** в окне SmartScreen нажмите «Подробнее → Выполнить в любом случае».
 - **Linux:** распакуйте архив и запустите `./install.sh`: ClipboardManager появится в меню приложений. Можно и без установки, сразу `./clipboard-manager`.
 
