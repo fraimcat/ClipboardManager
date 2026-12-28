@@ -7,17 +7,25 @@ use std::time::Duration;
 
 use arboard::Clipboard;
 use eframe::egui::{self, ViewportCommand};
+use enigo::{Direction, Enigo, Keyboard};
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const APP_ID: &str = "clipboard-manager";
 const HISTORY_KEY: &str = "history";
+const HOTKEY_KEY: &str = "hotkey";
 const MAX_ENTRIES: usize = 500;
 // shortcut: larger texts are not recorded because all history is one file, move to SQLite if they matter
 const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 const PANEL_SIZE: [f32; 2] = [380.0, 480.0];
+/// The panel while it asks for a new hotkey.
+const HOTKEY_SIZE: [f32; 2] = [300.0, 206.0];
 const ROW_HEIGHT: f32 = 36.0;
 const FOOTER_HEIGHT: f32 = 40.0;
+/// Vertical gap between widgets, and so between rows.
+const GAP: f32 = 2.0;
 const POLL: Duration = Duration::from_millis(500);
 
 /// Puts `text` on top of the history, moving it there if it is already known.
@@ -125,7 +133,152 @@ fn has_tray() -> bool {
     true
 }
 
-fn show_window(ctx: &egui::Context) {
+/// The scroll offset closest to `offset` that shows the whole row.
+fn scroll_to_row(row: usize, offset: f32, list_height: f32) -> f32 {
+    let top = row as f32 * (ROW_HEIGHT + GAP);
+    let lowest = (top + ROW_HEIGHT - list_height).max(0.0);
+    offset.max(lowest).min(top)
+}
+
+/// The hotkey for a key press, if it is safe to take away from all other programs.
+fn hotkey_from_press(key: egui::Key, pressed: egui::Modifiers) -> Option<HotKey> {
+    let name = match key {
+        egui::Key::Equals => "Equal",
+        egui::Key::OpenBracket => "BracketLeft",
+        egui::Key::CloseBracket => "BracketRight",
+        egui::Key::Backtick => "Backquote",
+        _ => key.name(),
+    };
+    let code = name.parse::<HotKey>().ok()?.key;
+    // Holding Shift or Cmd on the way to a combination is not a choice yet.
+    if matches!(
+        code,
+        Code::ShiftLeft
+            | Code::ShiftRight
+            | Code::ControlLeft
+            | Code::ControlRight
+            | Code::AltLeft
+            | Code::AltRight
+            | Code::MetaLeft
+            | Code::MetaRight
+            | Code::CapsLock
+            | Code::Fn
+    ) {
+        return None;
+    }
+    let mut modifiers = Modifiers::empty();
+    modifiers.set(Modifiers::CONTROL, pressed.ctrl);
+    modifiers.set(Modifiers::ALT, pressed.alt);
+    modifiers.set(Modifiers::SHIFT, pressed.shift);
+    modifiers.set(Modifiers::META, pressed.mac_cmd);
+    // Without these the key could no longer be used for typing.
+    let function_key = name.starts_with('F') && name.len() > 1;
+    let safe = function_key || pressed.ctrl || pressed.alt || pressed.mac_cmd;
+    safe.then(|| HotKey::new(Some(modifiers), code))
+}
+
+/// How the system writes the hotkey: ⇧⌘V on macOS, Ctrl+Shift+V elsewhere.
+fn hotkey_label(hotkey: HotKey) -> String {
+    let names = if cfg!(target_os = "macos") {
+        ["⌃", "⌥", "⇧", "⌘"]
+    } else {
+        ["Ctrl+", "Alt+", "Shift+", "Win+"]
+    };
+    let modifiers = [
+        Modifiers::CONTROL,
+        Modifiers::ALT,
+        Modifiers::SHIFT,
+        Modifiers::META,
+    ];
+    let mut label = String::new();
+    for (modifier, name) in modifiers.into_iter().zip(names) {
+        if hotkey.mods.contains(modifier) {
+            label += name;
+        }
+    }
+    let key = hotkey.key.to_string();
+    let short = ["Key", "Digit", "Arrow"]
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix));
+    label + short.unwrap_or(&key)
+}
+
+/// Cmd+Shift+V on macOS, Ctrl+Shift+V elsewhere.
+fn default_hotkey() -> HotKey {
+    let main = if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CONTROL
+    };
+    HotKey::new(Some(main | Modifiers::SHIFT), Code::KeyV)
+}
+
+fn hotkey_refusal(hotkey: HotKey, error: global_hotkey::Error) -> String {
+    let label = hotkey_label(hotkey);
+    match error {
+        global_hotkey::Error::AlreadyRegistered(_) => {
+            format!("Сочетание {label} занято другой программой")
+        }
+        _ => format!("Сочетание {label} не подходит, выберите другое"),
+    }
+}
+
+fn hotkey_menu_text(hotkey: HotKey) -> String {
+    format!("Горячая клавиша ({})…", hotkey_label(hotkey))
+}
+
+fn show_in_center(ctx: &egui::Context, size: [f32; 2]) {
+    show_window(ctx, size);
+    // shortcut: always the main screen, look up the cursor's one if several matter
+    if let Some(screen) = ctx.input(|i| i.viewport().monitor_size) {
+        let corner = (screen - egui::Vec2::from(size)) / 2.0;
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(corner.to_pos2()));
+    }
+}
+
+/// Shows the panel when the hotkey is pressed; picking an entry then pastes it.
+fn listen_to_hotkey(ctx: &egui::Context, paste: Arc<AtomicBool>, choosing: Arc<AtomicBool>) {
+    let ctx = ctx.clone();
+    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+        if event.state == HotKeyState::Pressed {
+            choosing.store(false, Ordering::Relaxed);
+            paste.store(true, Ordering::Relaxed);
+            show_in_center(&ctx, PANEL_SIZE);
+        }
+    }));
+}
+
+/// Presses Cmd+V or Ctrl+V once the previous window has the focus again.
+fn press_paste(mut enigo: Enigo) {
+    // Physical keys, so that it works in any keyboard layout.
+    const MODIFIER_AND_V: (u16, u16) = if cfg!(target_os = "macos") {
+        (55, 9)
+    } else if cfg!(windows) {
+        (0x1D, 0x2F)
+    } else {
+        (37, 55)
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let (modifier, v) = MODIFIER_AND_V;
+        // On failure the text is still in the clipboard, ready for a manual paste.
+        let _ = enigo
+            .raw(modifier, Direction::Press)
+            .and_then(|()| enigo.raw(v, Direction::Click));
+        let _ = enigo.raw(modifier, Direction::Release);
+    });
+}
+
+/// macOS keeps a windowless app active; other systems refocus the previous window themselves.
+fn give_focus_back() {
+    #[cfg(target_os = "macos")]
+    if let Some(main_thread) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(main_thread).hide(None);
+    }
+}
+
+fn show_window(ctx: &egui::Context, size: [f32; 2]) {
+    ctx.send_viewport_cmd(ViewportCommand::InnerSize(size.into()));
     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -155,10 +308,13 @@ fn move_to_icon(ctx: &egui::Context, icon: tray_icon::Rect) {
 fn create_tray(
     ctx: &egui::Context,
     quit: Arc<AtomicBool>,
+    paste: Arc<AtomicBool>,
+    choosing: Arc<AtomicBool>,
+    hotkey_item: &MenuItem,
 ) -> Result<TrayIcon, Box<dyn Error + Send + Sync>> {
     let open = MenuItem::new("Открыть", true, None);
     let exit = MenuItem::new("Выход", true, None);
-    let menu = Menu::with_items(&[&open, &exit])?;
+    let menu = Menu::with_items(&[&open, hotkey_item, &exit])?;
     let builder = TrayIconBuilder::new();
     // macOS recolors template icons to match the menu bar.
     #[cfg(target_os = "macos")]
@@ -171,7 +327,8 @@ fn create_tray(
         .with_menu_on_left_click(false)
         .build()?;
 
-    let click_ctx = ctx.clone();
+    let (click_ctx, click_paste) = (ctx.clone(), paste.clone());
+    let click_choosing = choosing.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
         if let TrayIconEvent::Click {
             button: MouseButton::Left,
@@ -180,15 +337,26 @@ fn create_tray(
             ..
         } = event
         {
+            click_paste.store(false, Ordering::Relaxed);
+            click_choosing.store(false, Ordering::Relaxed);
+            show_window(&click_ctx, PANEL_SIZE);
             move_to_icon(&click_ctx, rect);
-            show_window(&click_ctx);
         }
     }));
     let menu_ctx = ctx.clone();
-    let (open, exit) = (open.id().clone(), exit.id().clone());
+    let (open, choose, exit) = (
+        open.id().clone(),
+        hotkey_item.id().clone(),
+        exit.id().clone(),
+    );
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         if event.id == open {
-            show_window(&menu_ctx);
+            paste.store(false, Ordering::Relaxed);
+            choosing.store(false, Ordering::Relaxed);
+            show_in_center(&menu_ctx, PANEL_SIZE);
+        } else if event.id == choose {
+            choosing.store(true, Ordering::Relaxed);
+            show_in_center(&menu_ctx, HOTKEY_SIZE);
         } else if event.id == exit {
             quit.store(true, Ordering::Relaxed);
             menu_ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -220,7 +388,7 @@ fn apply_style(ctx: &egui::Context) {
                 _ => 14.0,
             };
         }
-        style.spacing.item_spacing = egui::vec2(4.0, 2.0);
+        style.spacing.item_spacing = egui::vec2(4.0, GAP);
         style.spacing.button_padding = egui::vec2(10.0, 6.0);
         style.interaction.selectable_labels = false;
 
@@ -258,6 +426,18 @@ struct App {
     /// Set by the tray menu; closing the window only hides it otherwise.
     quit: Arc<AtomicBool>,
     started: bool,
+    /// `None` if the system has no global hotkeys, e.g. Wayland without XWayland.
+    hotkeys: Option<GlobalHotKeyManager>,
+    hotkey: HotKey,
+    /// The tray menu item, which shows the current hotkey.
+    hotkey_item: MenuItem,
+    /// Whether the panel asks for a new hotkey instead of showing the history.
+    choosing: Arc<AtomicBool>,
+    /// Whether the panel was opened by the hotkey, so that the picked entry is also pasted.
+    paste: Arc<AtomicBool>,
+    /// Position among the found entries, moved with the arrow keys.
+    selected: usize,
+    scroll: f32,
     clipboard: Clipboard,
     history: Vec<String>,
     /// Last text seen in the clipboard, so that a deleted entry is not recorded again.
@@ -267,6 +447,109 @@ struct App {
 }
 
 impl App {
+    /// Copies the entry and, after the hotkey, pastes it. Returns whether the panel is done.
+    fn pick(&mut self, i: usize) -> bool {
+        // `logic` then sees the new clipboard text and moves the entry to the top.
+        if self.clipboard.set_text(&self.history[i]).is_err() {
+            self.error = Some("Не удалось скопировать, попробуйте ещё раз".into());
+            return false;
+        }
+        self.error = None;
+        if self.paste.load(Ordering::Relaxed) {
+            match Enigo::new(&enigo::Settings::default()) {
+                Ok(enigo) => press_paste(enigo),
+                Err(_) if cfg!(target_os = "macos") => {
+                    self.error = Some(
+                        "Текст скопирован. Чтобы он вставлялся сам, включите ClipboardManager: \
+                         Системные настройки → Конфиденциальность и безопасность → \
+                         Универсальный доступ."
+                            .into(),
+                    );
+                    return false;
+                }
+                Err(_) => {
+                    self.error = Some("Текст скопирован, но вставьте его сами: Ctrl+V".into());
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Replaces the hotkey, or keeps the old one if the system refuses the new one.
+    fn set_hotkey(&mut self, hotkey: HotKey, frame: &mut eframe::Frame) {
+        let Some(hotkeys) = &self.hotkeys else {
+            return; // the error is already on screen
+        };
+        let _ = hotkeys.unregister(self.hotkey); // fails if it was refused at startup
+        if let Err(e) = hotkeys.register(hotkey) {
+            let _ = hotkeys.register(self.hotkey);
+            self.error = Some(hotkey_refusal(hotkey, e));
+            return;
+        }
+        self.error = None;
+        self.hotkey = hotkey;
+        self.hotkey_item.set_text(hotkey_menu_text(hotkey));
+        if let Some(storage) = frame.storage_mut() {
+            storage.set_string(HOTKEY_KEY, hotkey.to_string());
+            storage.flush();
+        }
+    }
+
+    /// Asks for a new hotkey. Returns whether the panel is done.
+    fn hotkey_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        events: &[egui::Event],
+        frame: &mut eframe::Frame,
+    ) -> bool {
+        for event in events {
+            match event {
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                } => {
+                    // The physical key is the same in every keyboard layout.
+                    let key = physical_key.unwrap_or(*key);
+                    if let Some(hotkey) = hotkey_from_press(key, *modifiers) {
+                        self.set_hotkey(hotkey, frame);
+                    }
+                }
+                // egui reports the system shortcuts for these as events of their own.
+                egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {
+                    self.error = Some("Это сочетание нужно для обычного копирования".into());
+                }
+                _ => {}
+            }
+        }
+
+        let mut done = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space(6.0);
+            ui.label("Горячая клавиша");
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(hotkey_label(self.hotkey)).size(30.0));
+            ui.add_space(8.0);
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            } else {
+                let modifiers = if cfg!(target_os = "macos") {
+                    "⌃, ⌥ или ⌘"
+                } else {
+                    "Ctrl или Alt"
+                };
+                let hint = format!("Нажмите новое сочетание с {modifiers}\nили клавишу F1–F12");
+                ui.label(egui::RichText::new(hint).weak());
+            }
+            ui.add_space(12.0);
+            done = ui.button("Готово").clicked();
+        });
+        done
+    }
+
     /// Saves right away, because eframe does not autosave while the window is hidden.
     fn save_history(&self, frame: &mut eframe::Frame) {
         if let Some(storage) = frame.storage_mut() {
@@ -306,8 +589,23 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let events = ui.input(|i| i.raw.events.clone());
         let opened = events.contains(&egui::Event::WindowFocused(true));
-        let mut hide = events.contains(&egui::Event::WindowFocused(false))
-            || ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let lost_focus = events.contains(&egui::Event::WindowFocused(false));
+        let mut done = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+        let search_id = egui::Id::unique("search");
+        // Taken before the search field sees them, but only from it: other widgets need Enter too.
+        let (up, down, enter) = if ui.memory(|m| m.has_focus(search_id)) {
+            ui.input_mut(|i| {
+                let mut pressed = |key| i.consume_key(egui::Modifiers::NONE, key);
+                (
+                    pressed(egui::Key::ArrowUp),
+                    pressed(egui::Key::ArrowDown),
+                    pressed(egui::Key::Enter),
+                )
+            })
+        } else {
+            (false, false, false)
+        };
 
         // Windows cannot blend the corners of a transparent window reliably.
         let rounded = self.tray.is_some() && !cfg!(windows);
@@ -315,9 +613,15 @@ impl eframe::App for App {
             .fill(ui.visuals().panel_fill)
             .corner_radius(if rounded { 14 } else { 0 })
             .inner_margin(12);
+        let choosing = self.choosing.load(Ordering::Relaxed);
         egui::CentralPanel::default().frame(panel).show(ui, |ui| {
+            if choosing {
+                done |= self.hotkey_ui(ui, &events, frame);
+                return;
+            }
             let search_field = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
+                    .id(search_id)
                     .hint_text("Поиск")
                     .margin(egui::Margin::symmetric(12, 9))
                     .desired_width(f32::INFINITY),
@@ -325,7 +629,12 @@ impl eframe::App for App {
             if opened {
                 search_field.request_focus();
             }
+            if opened || search_field.changed() {
+                self.selected = 0;
+                self.scroll = 0.0;
+            }
             if let Some(error) = &self.error {
+                ui.add_space(6.0);
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.add_space(8.0);
@@ -333,6 +642,21 @@ impl eframe::App for App {
             let found = search(&self.history, &self.query);
             let (mut copy, mut delete, mut clear) = (None, None, false);
             let list_height = ui.available_height() - FOOTER_HEIGHT;
+            if up || down {
+                self.selected = if up {
+                    self.selected.saturating_sub(1)
+                } else {
+                    self.selected + 1
+                };
+            }
+            // Deleting or searching may have shortened the list.
+            self.selected = self.selected.min(found.len().saturating_sub(1));
+            if up || down {
+                self.scroll = scroll_to_row(self.selected, self.scroll, list_height);
+            }
+            if enter {
+                copy = found.get(self.selected).copied();
+            }
             if found.is_empty() {
                 let message = if self.history.is_empty() {
                     "Скопируйте текст, и он появится здесь"
@@ -344,11 +668,13 @@ impl eframe::App for App {
                     egui::Label::new(egui::RichText::new(message).weak()),
                 );
             } else {
-                egui::ScrollArea::vertical()
+                let area = egui::ScrollArea::vertical()
+                    .vertical_scroll_offset(self.scroll)
                     .auto_shrink(false)
                     .max_height(list_height)
                     .show_rows(ui, ROW_HEIGHT, found.len(), |ui, rows| {
-                        for &i in &found[rows] {
+                        for row in rows {
+                            let i = found[row];
                             let text = &self.history[i];
                             let line = text.trim_start().lines().next().unwrap_or_default();
                             let line: String = line.chars().take(300).collect();
@@ -359,7 +685,8 @@ impl eframe::App for App {
                                     egui::Button::new(line)
                                         .right_text("") // aligns the text to the left
                                         .truncate()
-                                        .frame_when_inactive(false),
+                                        .selected(row == self.selected)
+                                        .frame_when_inactive(row == self.selected),
                                 );
                                 if entry.clicked() {
                                     copy = Some(i);
@@ -382,6 +709,7 @@ impl eframe::App for App {
                             });
                         }
                     });
+                self.scroll = area.state.clamped_offset().y;
             }
 
             ui.add_space(8.0);
@@ -406,10 +734,7 @@ impl eframe::App for App {
                 self.save_history(frame);
             }
             if let Some(i) = copy {
-                // `logic` then sees the new clipboard text and moves the entry to the top.
-                let result = self.clipboard.set_text(&self.history[i]);
-                hide |= result.is_ok();
-                self.error = result.err().map(|e| format!("Не удалось скопировать: {e}"));
+                done |= self.pick(i);
             }
             if let Some(i) = delete
                 && i < self.history.len()
@@ -419,9 +744,17 @@ impl eframe::App for App {
             }
         });
 
-        if hide && self.tray.is_some() {
+        if self.tray.is_none() {
+            if done && self.paste.swap(false, Ordering::Relaxed) {
+                ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+        } else if done || lost_focus {
             self.query.clear();
+            self.choosing.store(false, Ordering::Relaxed);
             ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
+            if done {
+                give_focus_back();
+            }
         }
     }
 
@@ -480,12 +813,43 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             apply_style(&cc.egui_ctx);
             let quit = Arc::new(AtomicBool::new(false));
+            let paste = Arc::new(AtomicBool::new(false));
+            let choosing = Arc::new(AtomicBool::new(false));
+            let hotkey = cc
+                .storage
+                .and_then(|s| s.get_string(HOTKEY_KEY)?.parse().ok())
+                .unwrap_or_else(default_hotkey);
+            let hotkey_item = MenuItem::new(hotkey_menu_text(hotkey), true, None);
+            listen_to_hotkey(&cc.egui_ctx, paste.clone(), choosing.clone());
+            let refused = |e| hotkey_refusal(hotkey, e);
+            let (hotkeys, error) = match GlobalHotKeyManager::new() {
+                Ok(manager) => {
+                    let error = manager.register(hotkey).err();
+                    (Some(manager), error.map(refused))
+                }
+                Err(e) => (None, Some(refused(e))),
+            };
             Ok(Box::new(App {
                 tray: has_tray
-                    .then(|| create_tray(&cc.egui_ctx, quit.clone()))
+                    .then(|| {
+                        create_tray(
+                            &cc.egui_ctx,
+                            quit.clone(),
+                            paste.clone(),
+                            choosing.clone(),
+                            &hotkey_item,
+                        )
+                    })
                     .transpose()?,
                 quit,
                 started: false,
+                hotkeys,
+                hotkey,
+                hotkey_item,
+                choosing,
+                paste,
+                selected: 0,
+                scroll: 0.0,
                 clipboard: Clipboard::new()?,
                 history: cc
                     .storage
@@ -493,7 +857,7 @@ fn main() -> eframe::Result {
                     .unwrap_or_default(),
                 last: String::new(),
                 query: String::new(),
-                error: None,
+                error,
             }))
         }),
     )
@@ -517,6 +881,38 @@ mod tests {
         }
         assert_eq!(history.len(), MAX_ENTRIES);
         assert_eq!(history[0], MAX_ENTRIES.to_string());
+    }
+
+    #[test]
+    fn scrolling_moves_only_as_far_as_needed() {
+        let step = ROW_HEIGHT + GAP;
+        let height = 3.0 * step;
+        assert_eq!(scroll_to_row(1, 0.0, height), 0.0); // already visible
+        assert_eq!(scroll_to_row(3, 0.0, height), step - GAP); // down to the last row
+        assert_eq!(scroll_to_row(2, 5.0 * step, height), 2.0 * step); // up to the first row
+    }
+
+    #[test]
+    fn hotkeys_need_a_modifier_and_survive_saving() {
+        use egui::{Key, Modifiers as Pressed};
+        assert!(hotkey_from_press(Key::V, Pressed::NONE).is_none());
+        assert!(hotkey_from_press(Key::V, Pressed::SHIFT).is_none());
+        assert!(hotkey_from_press(Key::F, Pressed::NONE).is_none());
+        assert!(hotkey_from_press(Key::F5, Pressed::NONE).is_some());
+        assert!(hotkey_from_press(Key::ShiftLeft, Pressed::COMMAND).is_none());
+
+        let keys = [Key::V, Key::Num1, Key::Space, Key::ArrowUp, Key::Backtick];
+        for key in keys.into_iter().chain([Key::Equals, Key::OpenBracket]) {
+            let hotkey = hotkey_from_press(key, Pressed::CTRL | Pressed::SHIFT).unwrap();
+            assert_eq!(hotkey.to_string().parse().ok(), Some(hotkey));
+        }
+
+        let expected = if cfg!(target_os = "macos") {
+            "⇧⌘V"
+        } else {
+            "Ctrl+Shift+V"
+        };
+        assert_eq!(hotkey_label(default_hotkey()), expected);
     }
 
     #[test]

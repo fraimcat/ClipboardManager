@@ -5,15 +5,19 @@ edition = "2024"
 
 [dependencies]
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
+# x11rb: the default backend needs the libxdo system library.
+enigo = { version = "0.6", default-features = false, features = ["x11rb"] }
 eframe = { version = "0.38.1", features = ["persistence"] }
+global-hotkey = "0.11"
 # ksni: a pure D-Bus tray on Linux, no GTK needed.
 tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
 # The version eframe uses; needed for its per-platform event loop options.
 winit = { version = "0.30", default-features = false }
 
-# Already pulled in by arboard; used to detect password-manager entries.
+# Already pulled in by the crates above; for password-manager entries and giving focus back.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPasteboard"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSPasteboard", "NSResponder"] }
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.5"
