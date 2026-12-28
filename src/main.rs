@@ -6,16 +6,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arboard::Clipboard;
+use auto_launch::{AutoLaunch, AutoLaunchBuilder, WindowsEnableMode};
 use eframe::egui::{self, ViewportCommand};
 use enigo::{Direction, Enigo, Keyboard};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const APP_ID: &str = "clipboard-manager";
 const HISTORY_KEY: &str = "history";
 const HOTKEY_KEY: &str = "hotkey";
+/// Tells the app that the system started it at login.
+const AT_LOGIN: &str = "--at-login";
 const MAX_ENTRIES: usize = 500;
 // shortcut: larger texts are not recorded because all history is one file, move to SQLite if they matter
 const MAX_ENTRY_BYTES: usize = 1024 * 1024;
@@ -27,6 +30,10 @@ const FOOTER_HEIGHT: f32 = 40.0;
 /// Vertical gap between widgets, and so between rows.
 const GAP: f32 = 2.0;
 const POLL: Duration = Duration::from_millis(500);
+
+/// Set while the panel is hidden, and just before that, so that it draws nothing.
+/// A hidden window is not redrawn and would flash its last frame when shown again.
+static BLANK: AtomicBool = AtomicBool::new(false);
 
 /// Puts `text` on top of the history, moving it there if it is already known.
 fn push(history: &mut Vec<String>, text: String) {
@@ -278,6 +285,7 @@ fn give_focus_back() {
 }
 
 fn show_window(ctx: &egui::Context, size: [f32; 2]) {
+    BLANK.store(false, Ordering::Relaxed);
     ctx.send_viewport_cmd(ViewportCommand::InnerSize(size.into()));
     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -305,16 +313,35 @@ fn move_to_icon(ctx: &egui::Context, icon: tray_icon::Rect) {
     )));
 }
 
+/// `None` if the app cannot tell its own path.
+fn autostart() -> Option<AutoLaunch> {
+    let path = std::env::current_exe().ok()?;
+    AutoLaunchBuilder::new()
+        .set_app_name(APP_ID)
+        .set_app_path(path.to_str()?)
+        .set_bundle_identifiers(&["local.clipboardmanager.app"])
+        .set_windows_enable_mode(WindowsEnableMode::CurrentUser)
+        .set_args(&[AT_LOGIN])
+        .build()
+        .ok()
+}
+
+fn starts_at_login(autostart: Option<&AutoLaunch>) -> bool {
+    autostart.is_some_and(|a| a.is_enabled().unwrap_or(false))
+}
+
 fn create_tray(
     ctx: &egui::Context,
     quit: Arc<AtomicBool>,
     paste: Arc<AtomicBool>,
     choosing: Arc<AtomicBool>,
+    toggle_autostart: Arc<AtomicBool>,
     hotkey_item: &MenuItem,
+    autostart_item: &CheckMenuItem,
 ) -> Result<TrayIcon, Box<dyn Error + Send + Sync>> {
     let open = MenuItem::new("Открыть", true, None);
     let exit = MenuItem::new("Выход", true, None);
-    let menu = Menu::with_items(&[&open, hotkey_item, &exit])?;
+    let menu = Menu::with_items(&[&open, hotkey_item, autostart_item, &exit])?;
     let builder = TrayIconBuilder::new();
     // macOS recolors template icons to match the menu bar.
     #[cfg(target_os = "macos")]
@@ -344,9 +371,10 @@ fn create_tray(
         }
     }));
     let menu_ctx = ctx.clone();
-    let (open, choose, exit) = (
+    let (open, choose, at_login, exit) = (
         open.id().clone(),
         hotkey_item.id().clone(),
+        autostart_item.id().clone(),
         exit.id().clone(),
     );
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
@@ -357,6 +385,9 @@ fn create_tray(
         } else if event.id == choose {
             choosing.store(true, Ordering::Relaxed);
             show_in_center(&menu_ctx, HOTKEY_SIZE);
+        } else if event.id == at_login {
+            toggle_autostart.store(true, Ordering::Relaxed);
+            menu_ctx.request_repaint();
         } else if event.id == exit {
             quit.store(true, Ordering::Relaxed);
             menu_ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -431,6 +462,10 @@ struct App {
     hotkey: HotKey,
     /// The tray menu item, which shows the current hotkey.
     hotkey_item: MenuItem,
+    autostart: Option<AutoLaunch>,
+    autostart_item: CheckMenuItem,
+    /// Set by the tray menu, whose handler cannot hold the item itself.
+    toggle_autostart: Arc<AtomicBool>,
     /// Whether the panel asks for a new hotkey instead of showing the history.
     choosing: Arc<AtomicBool>,
     /// Whether the panel was opened by the hotkey, so that the picked entry is also pasted.
@@ -438,6 +473,10 @@ struct App {
     /// Position among the found entries, moved with the arrow keys.
     selected: usize,
     scroll: f32,
+    /// Whether an empty frame was already drawn before hiding.
+    blank_drawn: bool,
+    /// Whether hiding also returns the focus to the previous program.
+    focus_back: bool,
     clipboard: Clipboard,
     history: Vec<String>,
     /// Last text seen in the clipboard, so that a deleted entry is not recorded again.
@@ -551,6 +590,26 @@ impl App {
     }
 
     /// Saves right away, because eframe does not autosave while the window is hidden.
+    fn switch_autostart(&mut self, ctx: &egui::Context) {
+        let was_on = starts_at_login(self.autostart.as_ref());
+        if let Some(autostart) = &self.autostart {
+            // The result is read back below.
+            let _ = if was_on {
+                autostart.disable()
+            } else {
+                autostart.enable()
+            };
+        }
+        let is_on = starts_at_login(self.autostart.as_ref());
+        self.autostart_item.set_checked(is_on);
+        if is_on == was_on {
+            self.error = Some("Не удалось изменить запуск при входе".into());
+            self.choosing.store(false, Ordering::Relaxed);
+            self.paste.store(false, Ordering::Relaxed);
+            show_in_center(ctx, PANEL_SIZE);
+        }
+    }
+
     fn save_history(&self, frame: &mut eframe::Frame) {
         if let Some(storage) = frame.storage_mut() {
             eframe::set_value(storage, HISTORY_KEY, &self.history);
@@ -569,10 +628,13 @@ impl eframe::App for App {
             }
             // eframe always shows the window on the first frame.
             if closing || !self.started {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                BLANK.store(true, Ordering::Relaxed);
             }
         }
         self.started = true;
+        if self.toggle_autostart.swap(false, Ordering::Relaxed) {
+            self.switch_autostart(ctx);
+        }
 
         // A read error is normal here: the clipboard may hold an image or be locked by another app.
         if let Ok(text) = self.clipboard.get_text()
@@ -587,9 +649,32 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if BLANK.load(Ordering::Relaxed) {
+            // The window is opaque there, and empty would mean black.
+            if cfg!(windows) {
+                let fill = ui.visuals().panel_fill;
+                ui.painter().rect_filled(ui.max_rect(), 0, fill);
+            }
+            if !self.blank_drawn {
+                self.blank_drawn = true;
+                ui.ctx().request_repaint();
+                return;
+            }
+            ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
+            if std::mem::take(&mut self.focus_back) {
+                give_focus_back();
+            }
+            return;
+        }
+        self.blank_drawn = false;
+
         let events = ui.input(|i| i.raw.events.clone());
-        let opened = events.contains(&egui::Event::WindowFocused(true));
-        let lost_focus = events.contains(&egui::Event::WindowFocused(false));
+        // The last one counts: events that came while the window was hidden arrive together.
+        let focus = events.iter().rev().find_map(|event| match event {
+            egui::Event::WindowFocused(focused) => Some(*focused),
+            _ => None,
+        });
+        let (opened, lost_focus) = (focus == Some(true), focus == Some(false));
         let mut done = ui.input(|i| i.key_pressed(egui::Key::Escape));
 
         let search_id = egui::Id::unique("search");
@@ -751,10 +836,9 @@ impl eframe::App for App {
         } else if done || lost_focus {
             self.query.clear();
             self.choosing.store(false, Ordering::Relaxed);
-            ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
-            if done {
-                give_focus_back();
-            }
+            self.focus_back = done;
+            BLANK.store(true, Ordering::Relaxed);
+            ui.ctx().request_repaint();
         }
     }
 
@@ -773,7 +857,17 @@ fn main() -> eframe::Result {
             .map_err(|e| eframe::Error::AppCreation(e.into()))?;
     }
 
-    let has_tray = has_tray();
+    let mut has_tray = has_tray();
+    // At login the desktop may show its tray later than it starts the app.
+    if std::env::args().any(|arg| arg == AT_LOGIN) {
+        for _ in 0..30 {
+            if has_tray {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            has_tray = self::has_tray();
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Буфер обмена")
@@ -820,6 +914,10 @@ fn main() -> eframe::Result {
                 .and_then(|s| s.get_string(HOTKEY_KEY)?.parse().ok())
                 .unwrap_or_else(default_hotkey);
             let hotkey_item = MenuItem::new(hotkey_menu_text(hotkey), true, None);
+            let autostart = autostart();
+            let at_login = starts_at_login(autostart.as_ref());
+            let autostart_item = CheckMenuItem::new("Запускать при входе", true, at_login, None);
+            let toggle_autostart = Arc::new(AtomicBool::new(false));
             listen_to_hotkey(&cc.egui_ctx, paste.clone(), choosing.clone());
             let refused = |e| hotkey_refusal(hotkey, e);
             let (hotkeys, error) = match GlobalHotKeyManager::new() {
@@ -837,7 +935,9 @@ fn main() -> eframe::Result {
                             quit.clone(),
                             paste.clone(),
                             choosing.clone(),
+                            toggle_autostart.clone(),
                             &hotkey_item,
+                            &autostart_item,
                         )
                     })
                     .transpose()?,
@@ -846,10 +946,15 @@ fn main() -> eframe::Result {
                 hotkeys,
                 hotkey,
                 hotkey_item,
+                autostart,
+                autostart_item,
+                toggle_autostart,
                 choosing,
                 paste,
                 selected: 0,
                 scroll: 0.0,
+                blank_drawn: false,
+                focus_back: false,
                 clipboard: Clipboard::new()?,
                 history: cc
                     .storage
