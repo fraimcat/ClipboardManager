@@ -1,0 +1,65 @@
+# Запускается только тегом вида v1.0.0: тесты и сборка на трёх системах, затем страница в Releases.
+name: Сборка
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Не latest: компьютеров с Apple Silicon у GitHub не хватает. Приложение всё равно собирается для обоих процессоров.
+          - { os: macos-26-intel, file: ClipboardManager-mac.zip }
+          - { os: windows-latest, file: ClipboardManager-windows.exe }
+          # Не latest: программа, собранная на старой системе, работает и на новых, наоборот — нет.
+          - { os: ubuntu-22.04, file: ClipboardManager-linux.tar.gz }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --locked
+
+      - name: Приложение для Mac
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          mac/build.sh --universal
+          ditto -c -k --keepParent target/ClipboardManager.app ${{ matrix.file }}
+      - name: Программа для Windows
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --release --locked
+          cp target/release/clipboard-manager.exe ${{ matrix.file }}
+      - name: Программа для Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked
+          mkdir ClipboardManager
+          cp target/release/clipboard-manager linux/install.sh ClipboardManager/
+          cp assets/icon-256.png ClipboardManager/clipboard-manager.png
+          tar -czf ${{ matrix.file }} ClipboardManager
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.file }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "ClipboardManager $GITHUB_REF_NAME" --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
