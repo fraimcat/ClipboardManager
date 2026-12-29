@@ -508,7 +508,20 @@ impl App {
                     self.error = Some(format!("Файл перемещён или удалён: {lost}"));
                     return false;
                 }
+                // macOS silently drops files the app may not read. Opening one makes it ask the user.
+                if cfg!(target_os = "macos")
+                    && let Some(closed) = paths.iter().find(|p| std::fs::File::open(p).is_err())
+                {
+                    let closed = closed.to_string_lossy();
+                    self.error = Some(format!(
+                        "Нет доступа к файлу {closed}. Включите папку для ClipboardManager: \
+                         Системные настройки → Конфиденциальность и безопасность → \
+                         Файлы и папки."
+                    ));
+                    return false;
+                }
                 self.clipboard.set().file_list(paths).is_ok()
+                    && self.clipboard.get().file_list().is_ok()
             }
             Entry::Image { id, .. } => history::load_image(&self.images, *id)
                 .is_some_and(|image| self.clipboard.set_image(image).is_ok()),
