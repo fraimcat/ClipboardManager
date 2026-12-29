@@ -1,31 +1,34 @@
 #![windows_subsystem = "windows"]
 
+mod history;
+
+use std::collections::HashMap;
 use std::error::Error;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use arboard::Clipboard;
+use arboard::{Clipboard, ImageData};
 use auto_launch::{AutoLaunch, AutoLaunchBuilder, WindowsEnableMode};
 use eframe::egui::{self, ViewportCommand};
 use enigo::{Direction, Enigo, Keyboard};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use history::Entry;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const APP_ID: &str = "clipboard-manager";
-const HISTORY_KEY: &str = "history";
 const HOTKEY_KEY: &str = "hotkey";
 /// Tells the app that the system started it at login.
 const AT_LOGIN: &str = "--at-login";
-const MAX_ENTRIES: usize = 500;
-// shortcut: larger texts are not recorded because all history is one file, move to SQLite if they matter
-const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 const PANEL_SIZE: [f32; 2] = [380.0, 480.0];
 /// The panel while it asks for a new hotkey.
 const HOTKEY_SIZE: [f32; 2] = [300.0, 206.0];
 const ROW_HEIGHT: f32 = 36.0;
+const PREVIEW_IN_ROW: egui::Vec2 = egui::vec2(44.0, 26.0);
+const PREVIEW_ON_HOVER: egui::Vec2 = egui::vec2(320.0, 240.0);
 const FOOTER_HEIGHT: f32 = 40.0;
 /// Vertical gap between widgets, and so between rows.
 const GAP: f32 = 2.0;
@@ -35,22 +38,22 @@ const POLL: Duration = Duration::from_millis(500);
 /// A hidden window is not redrawn and would flash its last frame when shown again.
 static BLANK: AtomicBool = AtomicBool::new(false);
 
-/// Puts `text` on top of the history, moving it there if it is already known.
-fn push(history: &mut Vec<String>, text: String) {
-    if text.trim().is_empty() || text.len() > MAX_ENTRY_BYTES {
-        return;
-    }
-    history.retain(|entry| *entry != text);
-    history.insert(0, text);
-    history.truncate(MAX_ENTRIES);
+/// Changes whenever something is copied; a picture is only read then, as decoding it is slow.
+#[cfg(target_os = "macos")]
+fn change_count() -> i64 {
+    objc2_app_kit::NSPasteboard::generalPasteboard().changeCount() as i64
 }
 
-/// Indices of the entries containing `query`, ignoring case.
-fn search(history: &[String], query: &str) -> Vec<usize> {
-    let query = query.trim().to_lowercase();
-    (0..history.len())
-        .filter(|&i| history[i].to_lowercase().contains(&query))
-        .collect()
+#[cfg(windows)]
+fn change_count() -> i64 {
+    clipboard_win::raw::seq_num().map_or(0, |n| n.get().into())
+}
+
+// shortcut: Linux has no such counter, so a picture is read every two seconds, use XFixes events if that is slow
+#[cfg(target_os = "linux")]
+fn change_count() -> i64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |time| time.as_secs() as i64 / 2)
 }
 
 /// Whether the copying app (e.g. a password manager) asked clipboard managers to skip this content.
@@ -480,9 +483,15 @@ struct App {
     /// Whether hiding also returns the focus to the previous program.
     focus_back: bool,
     clipboard: Clipboard,
-    history: Vec<String>,
-    /// Last text seen in the clipboard, so that a deleted entry is not recorded again.
-    last: String,
+    history: Vec<Entry>,
+    /// Last thing seen in the clipboard, so that a deleted entry is not recorded again.
+    last: Option<Entry>,
+    /// The folder with copied pictures.
+    images: PathBuf,
+    /// `change_count` when a picture was last read.
+    image_read: i64,
+    /// Small pictures for the list, loaded while the panel is open.
+    previews: HashMap<u64, Option<egui::TextureHandle>>,
     query: String,
     error: Option<String>,
 }
@@ -490,18 +499,38 @@ struct App {
 impl App {
     /// Copies the entry and, after the hotkey, pastes it. Returns whether the panel is done.
     fn pick(&mut self, i: usize) -> bool {
-        // `logic` then sees the new clipboard text and moves the entry to the top.
-        if self.clipboard.set_text(&self.history[i]).is_err() {
+        let entry = self.history[i].clone();
+        let copied = match &entry {
+            Entry::Text(text) => self.clipboard.set_text(text).is_ok(),
+            Entry::Files(paths) => {
+                if let Some(lost) = paths.iter().find(|path| !path.exists()) {
+                    let lost = lost.to_string_lossy();
+                    self.error = Some(format!("Файл перемещён или удалён: {lost}"));
+                    return false;
+                }
+                self.clipboard.set().file_list(paths).is_ok()
+            }
+            Entry::Image { id, .. } => history::load_image(&self.images, *id)
+                .is_some_and(|image| self.clipboard.set_image(image).is_ok()),
+        };
+        if !copied {
             self.error = Some("Не удалось скопировать, попробуйте ещё раз".into());
             return false;
         }
+        // Not recorded as new: the system may give back other paths or pixels than it got.
+        self.image_read = change_count();
+        self.last = match &entry {
+            Entry::Files(_) => self.clipboard.get().file_list().ok().map(Entry::Files),
+            _ => Some(entry.clone()),
+        };
+        history::push(&mut self.history, entry);
         self.error = None;
         if self.paste.load(Ordering::Relaxed) {
             match Enigo::new(&enigo::Settings::default()) {
                 Ok(enigo) => press_paste(enigo),
                 Err(_) if cfg!(target_os = "macos") => {
                     self.error = Some(
-                        "Текст скопирован. Чтобы он вставлялся сам, включите ClipboardManager: \
+                        "Скопировано. Чтобы запись вставлялась сама, включите ClipboardManager: \
                          Системные настройки → Конфиденциальность и безопасность → \
                          Универсальный доступ."
                             .into(),
@@ -509,7 +538,7 @@ impl App {
                     return false;
                 }
                 Err(_) => {
-                    self.error = Some("Текст скопирован, но вставьте его сами: Ctrl+V".into());
+                    self.error = Some("Скопировано, но вставьте сами: Ctrl+V".into());
                     return false;
                 }
             }
@@ -612,10 +641,39 @@ impl App {
         }
     }
 
+    /// What is in the clipboard, with the pixels if it is a picture.
+    fn read_clipboard(&mut self) -> Option<(Entry, Option<ImageData<'static>>)> {
+        // Copied files also come as text with their names.
+        if let Ok(paths) = self.clipboard.get().file_list()
+            && !paths.is_empty()
+        {
+            return Some((Entry::Files(paths), None));
+        }
+        if let Ok(text) = self.clipboard.get_text() {
+            return Some((Entry::Text(text), None));
+        }
+        let count = change_count();
+        if count == self.image_read {
+            return None;
+        }
+        let image = self.clipboard.get_image().ok()?;
+        self.image_read = count;
+        Some((Entry::of_image(&image), Some(image)))
+    }
+
+    fn preview(&mut self, ctx: &egui::Context, id: u64) -> Option<egui::TextureHandle> {
+        let load = || {
+            let image = history::load_preview(&self.images, id)?;
+            let size = [image.width() as usize, image.height() as usize];
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &image);
+            Some(ctx.load_texture(format!("{id:x}"), pixels, egui::TextureOptions::LINEAR))
+        };
+        self.previews.entry(id).or_insert_with(load).clone()
+    }
+
     fn save_history(&self, frame: &mut eframe::Frame) {
         if let Some(storage) = frame.storage_mut() {
-            eframe::set_value(storage, HISTORY_KEY, &self.history);
-            storage.flush();
+            history::save(storage, &self.history, &self.images);
         }
     }
 }
@@ -641,14 +699,22 @@ impl eframe::App for App {
             self.switch_autostart(ctx);
         }
 
-        // A read error is normal here: the clipboard may hold an image or be locked by another app.
-        if let Ok(text) = self.clipboard.get_text()
-            && text != self.last
+        // Finding nothing is normal: the clipboard may be locked by another app.
+        if let Some((entry, image)) = self.read_clipboard()
+            && self.last.as_ref() != Some(&entry)
             && !is_concealed()
         {
-            self.last.clone_from(&text);
-            push(&mut self.history, text);
-            self.save_history(frame);
+            self.last = Some(entry.clone());
+            let saved = match (&entry, image) {
+                (Entry::Image { id, .. }, Some(image)) => {
+                    history::save_image(&self.images, *id, image).is_ok()
+                }
+                _ => true,
+            };
+            if saved {
+                history::push(&mut self.history, entry);
+                self.save_history(frame);
+            }
         }
         ctx.request_repaint_after(POLL);
     }
@@ -735,7 +801,7 @@ impl eframe::App for App {
             }
             ui.add_space(8.0);
 
-            let found = search(&self.history, &self.query);
+            let found = history::search(&self.history, &self.query);
             let (mut copy, mut delete, mut clear) = (None, None, false);
             let list_height = ui.available_height() - FOOTER_HEIGHT;
             if up || down {
@@ -755,7 +821,7 @@ impl eframe::App for App {
             }
             if found.is_empty() {
                 let message = if self.history.is_empty() {
-                    "Скопируйте текст, и он появится здесь"
+                    "Скопируйте что-нибудь, и оно появится здесь"
                 } else {
                     "Ничего не найдено"
                 };
@@ -771,14 +837,24 @@ impl eframe::App for App {
                     .show_rows(ui, ROW_HEIGHT, found.len(), |ui, rows| {
                         for row in rows {
                             let i = found[row];
-                            let text = &self.history[i];
-                            let line = text.trim_start().lines().next().unwrap_or_default();
-                            let line: String = line.chars().take(300).collect();
+                            let item = self.history[i].clone();
+                            let title = item.title();
+                            let line = title.trim_start().lines().next().unwrap_or_default();
+                            let mut line: String = line.chars().take(300).collect();
+                            let mut preview = None;
+                            match item {
+                                Entry::Text(_) => {}
+                                Entry::Files(_) => line.insert_str(0, "📄 "),
+                                Entry::Image { id, .. } => preview = self.preview(ui.ctx(), id),
+                            }
+                            let small = preview.as_ref().map(|texture| {
+                                egui::Image::new(texture).fit_to_exact_size(PREVIEW_IN_ROW)
+                            });
                             ui.horizontal(|ui| {
                                 let width = ui.available_width() - ROW_HEIGHT - 4.0;
                                 let entry = ui.add_sized(
                                     [width, ROW_HEIGHT],
-                                    egui::Button::new(line)
+                                    egui::Button::opt_image_and_text(small, Some(line.into()))
                                         .right_text("") // aligns the text to the left
                                         .truncate()
                                         .selected(row == self.selected)
@@ -788,7 +864,12 @@ impl eframe::App for App {
                                     copy = Some(i);
                                 }
                                 entry.on_hover_ui(|ui| {
-                                    ui.label(text.chars().take(1000).collect::<String>());
+                                    if let Some(texture) = &preview {
+                                        ui.add(
+                                            egui::Image::new(texture).max_size(PREVIEW_ON_HOVER),
+                                        );
+                                    }
+                                    ui.label(item.details().chars().take(1000).collect::<String>());
                                 });
                                 let remove = ui.add_sized(
                                     [ROW_HEIGHT, ROW_HEIGHT],
@@ -831,6 +912,7 @@ impl eframe::App for App {
             }
             if let Some(i) = copy {
                 done |= self.pick(i);
+                self.save_history(frame);
             }
             if let Some(i) = delete
                 && i < self.history.len()
@@ -846,6 +928,7 @@ impl eframe::App for App {
             }
         } else if done || lost_focus {
             self.query.clear();
+            self.previews.clear();
             self.choosing.store(false, Ordering::Relaxed);
             self.focus_back = done;
             BLANK.store(true, Ordering::Relaxed);
@@ -968,11 +1051,13 @@ fn main() -> eframe::Result {
                 blank_drawn: false,
                 focus_back: false,
                 clipboard: Clipboard::new()?,
-                history: cc
-                    .storage
-                    .and_then(|s| eframe::get_value(s, HISTORY_KEY))
-                    .unwrap_or_default(),
-                last: String::new(),
+                history: cc.storage.map(history::load).unwrap_or_default(),
+                last: None,
+                images: eframe::storage_dir(APP_ID)
+                    .ok_or("no folder for the history")?
+                    .join("images"),
+                image_read: 0,
+                previews: HashMap::new(),
                 query: String::new(),
                 error,
             }))
@@ -983,22 +1068,6 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn push_moves_duplicates_up_and_enforces_limits() {
-        let mut history = Vec::new();
-        for text in ["a", "b", "a", " \n"] {
-            push(&mut history, text.into());
-        }
-        push(&mut history, "x".repeat(MAX_ENTRY_BYTES + 1));
-        assert_eq!(history, ["a", "b"]);
-
-        for i in 0..=MAX_ENTRIES {
-            push(&mut history, i.to_string());
-        }
-        assert_eq!(history.len(), MAX_ENTRIES);
-        assert_eq!(history[0], MAX_ENTRIES.to_string());
-    }
 
     #[test]
     fn scrolling_moves_only_as_far_as_needed() {
@@ -1030,13 +1099,5 @@ mod tests {
             "Ctrl+Shift+V"
         };
         assert_eq!(hotkey_label(default_hotkey()), expected);
-    }
-
-    #[test]
-    fn search_ignores_case_and_keeps_order() {
-        let history = ["Привет, мир", "hello", "ПРИВЕТ"].map(String::from);
-        assert_eq!(search(&history, " привет "), [0, 2]);
-        assert_eq!(search(&history, ""), [0, 1, 2]);
-        assert!(search(&history, "нет").is_empty());
     }
 }

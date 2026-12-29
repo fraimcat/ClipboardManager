@@ -1,6 +1,6 @@
 [package]
 name = "clipboard-manager"
-version = "1.2.2"
+version = "1.3.0"
 edition = "2024"
 
 [dependencies]
@@ -14,6 +14,9 @@ tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
 # The version eframe uses; needed for its per-platform event loop options.
 winit = { version = "0.30", default-features = false }
 auto-launch = "0.6"
+serde = { version = "1", features = ["derive"] }
+# Already pulled in by arboard; keeps copied pictures as PNG.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Already pulled in by the crates above; for password-manager entries and giving focus back.
 [target.'cfg(target_os = "macos")'.dependencies]
